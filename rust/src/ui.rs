@@ -3,7 +3,7 @@ use crate::{
     cleanup::{self, Actions, Candidate, Journal, Plan},
     history::Change,
     session::{Reply, Request, Row, ScanState, Session, Status},
-    snapshots::Snapshot,
+    snapshots::{DIFFERENT_DEPENDENCY_SCOPES, Snapshot},
 };
 use anyhow::{Context, Result};
 use crossterm::{
@@ -949,10 +949,10 @@ impl App {
                     .map(|n| n.status_name())
                     .unwrap_or("UNKNOWN");
                 let complete = self.status.root_node.as_ref().is_some_and(|n| n.measured());
-                let detail = if complete {
-                    "Accessible scan scope measured"
-                } else {
-                    "Some areas could not be measured"
+                let detail = match self.status.root_node.as_ref().map(|n| n.status) {
+                    Some(0) => "Accessible scan scope measured",
+                    Some(1) => "Scan root excluded",
+                    _ => "Some areas could not be measured",
                 };
                 (
                     format!(
@@ -1461,7 +1461,20 @@ impl App {
         let mut state = TableState::default().with_selected(Some(self.history_index));
         frame.render_stateful_widget(table, area, &mut state);
         if self.history.is_empty() {
-            frame.render_widget(Paragraph::new("Complete two scans of the same root to compare sizes. No directory size changes appear for an unchanged pair. Press s to choose saved scan IDs.").wrap(Wrap{trim:false}),Rect::new(area.x+2,area.y+3,area.width.saturating_sub(4),area.height.saturating_sub(4)));
+            let message = match &self.compared {
+                Some((a, b)) if !a.same_dependency_scope(b) => DIFFERENT_DEPENDENCY_SCOPES,
+                Some(_) => "No directory size changes in this scope.",
+                None => "Complete two scans of the same root to compare sizes.",
+            };
+            frame.render_widget(
+                Paragraph::new(message).wrap(Wrap { trim: false }),
+                Rect::new(
+                    area.x + 2,
+                    area.y + 3,
+                    area.width.saturating_sub(4),
+                    area.height.saturating_sub(4),
+                ),
+            );
         }
     }
     fn draw_journals(&self, frame: &mut Frame, area: Rect) {

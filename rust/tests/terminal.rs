@@ -57,6 +57,12 @@ fn actual_terminal_full_scans_save_compare_and_quit_without_background_work() {
     fs::create_dir_all(root.join("b")).unwrap();
     fs::write(root.join("a/data"), vec![1; 8192]).unwrap();
     fs::write(root.join("b/data"), vec![1; 4096]).unwrap();
+    fs::create_dir_all(root.join("node_modules/package")).unwrap();
+    fs::write(
+        root.join("node_modules/package/dependency-data"),
+        vec![1; 1048576],
+    )
+    .unwrap();
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 45,
@@ -94,6 +100,11 @@ fn actual_terminal_full_scans_save_compare_and_quit_without_background_work() {
     });
     let initial = parser.lock().unwrap().screen().contents();
     assert!(initial.contains("Coverage: MEASURED"));
+    assert!(
+        initial
+            .lines()
+            .any(|line| line.contains("SKIPPED") && line.contains("node_modules/"))
+    );
     assert!(!initial.contains("Starting a full scan"));
     assert!(!initial.contains("lazy details"));
     writer.write_all(b"\x1b[B").unwrap();

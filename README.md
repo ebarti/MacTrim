@@ -18,10 +18,9 @@ Python, Cargo and an interpreter are not needed to run the packaged app.
 `build-info` reports the compiled source revision and executable checksum.
 
 Opening Storage starts **one full scan** of its chosen root. **r** starts another
-full scan after the current one finishes. Every pass inspects metadata throughout
-the accessible scope, including dependency folders and directories deeper than
-eight levels. Previous measurements are used for browsing and comparison, never
-to skip files in a new pass. An edit outside MacTrim does not trigger any work.
+full scan after the current one finishes. Every pass measures the included scope
+at any depth. Earlier measurements are available for browsing and comparison.
+An edit outside MacTrim does not trigger any work.
 
 ```sh
 mactrim storage /               # interactive app, new full scan
@@ -82,12 +81,12 @@ directory-count or browsing-depth limit, and no automatic deletion of old scans.
 The app shows the actual allocated footprint of its saved data. It grows with
 the number and size of scans retained.
 
-History compares any two saved scans of the same root. It shows before/after
-allocated sizes and signed growth. Nested directory totals overlap and must not
-be summed. A newly added or removed directory has a known zero endpoint only
-when its parent was measured. Unreadable scopes, missing detail in an imported
-legacy tree, and a replaced root have **unknown growth**. A completed traversal
-can be `PARTIAL` or `DENIED`; its saved state does not claim access to those areas.
+History compares saved scans of the same root and shows before/after allocated
+sizes and signed growth. Nested directory totals overlap. A newly added or
+removed directory has a known zero endpoint only when its parent was measured.
+Directory growth is unknown across scans with different dependency exclusions.
+Unreadable scopes, missing detail in an imported legacy tree, and a replaced root
+also have **unknown growth**. A completed traversal can be `PARTIAL` or `DENIED`.
 
 Physical filesystem used/available capacity is recorded with each completed
 scan and shown separately from directory allocation estimates. A scan measures
@@ -109,12 +108,17 @@ history remains in its original database; it is not relabeled as full scans.
 
 ## Measurement and access
 
-Sizes include accessible descendants at every depth. Logical size is `st_size`;
-allocated size is `st_blocks × 512`. Regular hardlinks count once across each
-full scan; sorted traversal stabilizes attribution. Symlinks are not followed.
-Special mounts, unrelated volumes, the duplicate APFS Data alias and MacTrim's
-own state are excluded. `SKIPPED` identifies these boundaries. Errors retain the
-first affected path and operating-system error.
+Sizes include accessible descendants in the scan scope at every depth. Storage
+excludes directories named `node_modules`, `.venv`, `venv`, `.tox`, `.nox`, and
+`__pypackages__` before opening them. They appear as `SKIPPED`, and their bytes
+are omitted from directory totals. Physical filesystem capacity still counts
+their usage. Cleanup discovery can inspect these folders when requested.
+
+Logical size uses `st_size`. Allocated size uses `st_blocks × 512`. Each regular
+hardlink counts once per scan, with sorted traversal for consistent attribution.
+Storage also skips symlinks, special mounts, unrelated volumes, the duplicate
+APFS Data alias, and MacTrim's own state. Errors retain the first affected path
+and operating-system error.
 
 The first totals require descendant metadata inspection, as `du` does; there is
 no constant-time recursive directory-size query. Storage scans do not read file

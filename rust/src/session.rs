@@ -4,7 +4,7 @@ use crate::{
     history::{CapacityPoint, Change},
     model::*,
     scan,
-    snapshots::{Capture, Comparison, Snapshot, Snapshots},
+    snapshots::{Capture, Comparison, DIFFERENT_DEPENDENCY_SCOPES, Snapshot, Snapshots},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -257,8 +257,7 @@ impl Session {
                             p.status.filesystem_used = used;
                             p.status.filesystem_available = available;
                         }
-                        progress.lock().unwrap().phase =
-                            "Full scan: measuring metadata at every depth".into();
+                        progress.lock().unwrap().phase = "Measuring included directories".into();
                         public.write().unwrap().status.scan_state = ScanState::Scanning;
                         let index = Arc::new(scan::full(
                             &root,
@@ -552,9 +551,12 @@ fn history_reply(
         .cloned()
         .collect();
     reply.more = comparison.changes.len() > offset.saturating_add(limit);
-    reply.message =
+    reply.message = if a.same_dependency_scope(&b) {
         "Saved scan comparison; nested directory totals overlap; incomplete growth is unknown"
-            .into();
+    } else {
+        DIFFERENT_DEPENDENCY_SCOPES
+    }
+    .into();
     reply.compare_from = Some(a);
     reply.compare_to = Some(b);
     reply.same_filesystem = Some(comparison.same_filesystem);
@@ -583,6 +585,8 @@ pub fn directory_rows(
     anchor: Option<&Path>,
 ) -> Result<(Vec<Row>, bool, usize)> {
     ensure!(limit > 0, "Page size must be positive");
+    // Older scans can provide saved rows here. Browsing never opens an excluded dependency tree.
+    let read_live = !scan::dependency_path(path);
     let anchor = anchor.filter(|p| p.parent() == Some(path)).and_then(|p| {
         index
             .and_then(|i| i.nodes.get(p))
@@ -592,6 +596,9 @@ pub fn directory_rows(
                 directory: true,
             })
             .or_else(|| {
+                if !read_live {
+                    return None;
+                }
                 let m = fs::symlink_metadata(p).ok()?;
                 if m.is_dir() {
                     return None;
@@ -663,7 +670,7 @@ pub fn directory_rows(
             }
         }
     }
-    if let Ok(entries) = fs::read_dir(path) {
+    if read_live && let Ok(entries) = fs::read_dir(path) {
         for entry in entries.flatten() {
             let meta = match fs::symlink_metadata(entry.path()) {
                 Ok(m) => m,
@@ -675,7 +682,11 @@ pub fn directory_rows(
                         path: entry.path(),
                         directory: true,
                         node: Node {
-                            status: 4,
+                            status: if scan::dependency_name(&entry.file_name()) {
+                                1
+                            } else {
+                                4
+                            },
                             ..Node::default()
                         },
                     });

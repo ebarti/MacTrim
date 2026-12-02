@@ -17,6 +17,9 @@ use std::{
     sync::atomic::AtomicBool,
 };
 
+pub(crate) const DIFFERENT_DEPENDENCY_SCOPES: &str =
+    "These scans use different dependency exclusions. Directory growth is unknown.";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Snapshot {
     pub id: u64,
@@ -33,15 +36,21 @@ pub struct Snapshot {
     pub filesystem_used: u64,
     pub filesystem_available: u64,
     pub imported: bool,
+    #[serde(default)]
+    pub excludes_dependencies: bool,
     pub generation: Generation,
 }
 impl Snapshot {
     pub fn coverage_name(&self) -> &'static str {
         match self.coverage {
             0 => "MEASURED",
+            1 => "SKIPPED",
             3 => "DENIED",
             _ => "PARTIAL",
         }
+    }
+    pub fn same_dependency_scope(&self, other: &Self) -> bool {
+        self.excludes_dependencies == other.excludes_dependencies
     }
 }
 
@@ -193,6 +202,7 @@ impl Snapshots {
                 filesystem_used: 0,
                 filesystem_available: 0,
                 imported: true,
+                excludes_dependencies: false,
                 generation,
             };
             self.insert(snapshot)?;
@@ -252,6 +262,7 @@ impl Snapshots {
                 filesystem_used: used,
                 filesystem_available: available,
                 imported: false,
+                excludes_dependencies: true,
                 generation: generation.clone(),
             };
             self.insert(snapshot)
@@ -368,10 +379,14 @@ impl Snapshots {
             from.root == to.root && scope.starts_with(&from.root),
             "Scans and comparison path must share a root"
         );
-        let before = self.load(from)?;
-        let after = self.load(to)?;
         let same_filesystem = from.identity.same_root(&to.identity);
-        let mut changes = differences(&before, &after, to.finished, same_filesystem);
+        let mut changes = if from.same_dependency_scope(to) {
+            let before = self.load(from)?;
+            let after = self.load(to)?;
+            differences(&before, &after, to.finished, same_filesystem)
+        } else {
+            Vec::new()
+        };
         changes.retain(|c| c.path.starts_with(scope));
         changes.sort_unstable_by(|a, b| {
             b.growth()

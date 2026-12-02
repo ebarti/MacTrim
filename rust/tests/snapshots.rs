@@ -1,6 +1,6 @@
 use mactrim_rs::{
     model::*,
-    scan,
+    scan, session,
     snapshots::{Capture, Snapshots},
     store::{self, Generation},
 };
@@ -75,19 +75,80 @@ fn each_full_scan_is_distinct_and_compares_changes_without_any_notifications() {
 }
 
 #[test]
-fn complete_scans_retain_dependency_and_deep_directory_details() {
+fn complete_scans_skip_dependency_trees_and_retain_deep_directory_details() {
     let (_temp, root, state) = fixture();
-    let deep = root
-        .join("node_modules")
+    let project = root.join("workspace/project");
+    let deep = project
+        .join("node_modules_backup")
         .join((0..18).map(|n| format!("depth-{n}")).collect::<PathBuf>());
     fs::create_dir_all(&deep).unwrap();
-    fs::write(deep.join("payload"), vec![1; 65536]).unwrap();
+    fs::write(deep.join("venv"), vec![1; 65536]).unwrap();
+    let dependency_names = [
+        "node_modules",
+        ".venv",
+        "venv",
+        ".tox",
+        ".nox",
+        "__pypackages__",
+    ];
+    for name in dependency_names {
+        let nested = project.join(name).join("package");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("payload"), vec![2; 1048576]).unwrap();
+    }
     let mut store = Snapshots::open(&state).unwrap();
     let (saved, index) = save(&mut store, &root);
-    assert!(index.nodes.contains_key(&deep));
-    assert!(index.nodes.values().all(|n| n.flags & COLLAPSED == 0));
-    assert!(index.nodes[&root.join("node_modules")].logical >= 65536);
+    for name in dependency_names {
+        let path = project.join(name);
+        let skipped = &index.nodes[&path];
+        assert_eq!(skipped.status_name(), "SKIPPED", "{name}");
+        assert_eq!(
+            (skipped.logical, skipped.allocated, skipped.entries),
+            (0, 0, 0)
+        );
+        assert!(!index.nodes.contains_key(&path.join("package")));
+    }
+    assert_eq!(index.visited, index.nodes.len() as u64 + 1);
+    assert_eq!(index.nodes[&deep].status_name(), "MEASURED");
+    assert!(index.nodes[&deep].logical >= 65536);
+    assert!(saved.logical < 1048576);
+    assert!(saved.allocated < 1048576);
+    assert_eq!(saved.coverage_name(), "MEASURED");
     assert_eq!(store.load(&saved).unwrap().nodes, index.nodes);
+}
+
+#[test]
+fn earlier_snapshots_stay_readable_without_comparing_different_dependency_scopes() {
+    let (_temp, root, state) = fixture();
+    let data = root.join("data");
+    fs::write(&data, vec![1; 8192]).unwrap();
+    let mut store = Snapshots::open(&state).unwrap();
+    let (first, original_index) = save(&mut store, &root);
+    drop(store);
+
+    // Reproduce a catalog entry written before dependency exclusions existed.
+    let mut old = serde_json::to_value(&first).unwrap();
+    old.as_object_mut().unwrap().remove("excludes_dependencies");
+    let db = rusqlite::Connection::open(state.join("scans.sqlite3")).unwrap();
+    db.execute(
+        "UPDATE snapshots SET data=? WHERE id=?",
+        rusqlite::params![old.to_string(), i64::try_from(first.id).unwrap()],
+    )
+    .unwrap();
+    drop(db);
+
+    fs::write(&data, vec![2; 65536]).unwrap();
+    let mut store = Snapshots::open(&state).unwrap();
+    let first = store.get(first.id).unwrap();
+    let (second, _) = save(&mut store, &root);
+    assert!(!first.excludes_dependencies && second.excludes_dependencies);
+    assert_eq!(store.load(&first).unwrap().nodes, original_index.nodes);
+    assert_ne!(first.logical, second.logical);
+    let reply = session::history(&state, &root, Some(first.id), Some(second.id), 0, 100).unwrap();
+    assert_eq!(reply.same_filesystem, Some(true));
+    assert!(reply.history.is_empty());
+    assert!(reply.message.contains("different dependency exclusions"));
+    assert_eq!(reply.capacity_history.len(), 2);
 }
 
 #[test]

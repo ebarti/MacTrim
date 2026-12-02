@@ -1,11 +1,12 @@
 # Full scans and saved comparisons
 
-Every measurement traverses its complete chosen root. Earlier trees supply
-comparison values and browsing while a scan runs; they never skip metadata in a
-new scan. Directory details are retained at every depth, including dependency
-folders. Traversal sorts names so unchanged hardlinks have consistent allocation
-attribution between full scans. Regular hardlinks count once, symlinks are not
-followed, and special mounts and the duplicate APFS Data alias remain excluded.
+Every measurement traverses the included scope of its chosen root and retains
+directory details at every depth. Earlier trees supply comparison values and
+browsing while a scan runs. The scanner records `SKIPPED` boundaries for
+`node_modules`, `.venv`, `venv`, `.tox`, `.nox`, and `__pypackages__` and leaves
+their subtrees out of the scan. Traversal sorts names so unchanged hardlinks have
+consistent allocation attribution between scans. Regular hardlinks count once.
+The scanner also skips symlinks, special mounts, and the duplicate APFS Data alias.
 
 Each completed traversal is saved as a separate compressed parent/name tree.
 The catalog in `scans.sqlite3` gives it a numeric scan ID, start and finish times,
@@ -21,12 +22,12 @@ completed traversal with partial coverage, which is saved with the actual error.
 Measurements span a mutable filesystem over an interval; they do not claim an
 atomic filesystem snapshot.
 
-Comparisons load two saved trees of the same root. They show both measurements
-and directory changes, with nested aggregates explicitly overlapping. Added or
-removed directories have a known zero endpoint only when the corresponding
-parent scope was measured. Inaccessible, previously collapsed or replaced-root
-coverage has unknown growth. Physical capacity is compared separately from
-directory allocated-byte estimates.
+Comparisons load two saved trees of the same root and show changes in overlapping
+directory totals. Added or removed directories have a known zero endpoint only
+when the corresponding parent scope was measured. Inaccessible, previously
+collapsed, or replaced-root coverage has unknown growth. Directory growth is
+also unknown when one scan used the dependency exclusions and the other used an
+earlier policy. Physical capacity is compared separately from directory estimates.
 
 The last saved Rust-service index is imported once as a labeled legacy scan.
 Its previous coverage and collapsed detail remain visible. Original generation

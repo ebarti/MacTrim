@@ -35,7 +35,7 @@ enum Commands {
         #[arg(default_value = "/")]
         root: PathBuf,
     },
-    /// Measure every accessible directory and save a distinct completed scan.
+    /// Measure the included scope and save a distinct completed scan.
     Scan {
         #[arg(default_value = "/")]
         root: PathBuf,
@@ -192,6 +192,9 @@ fn print_snapshot(snapshot: &Snapshot) {
             snapshot.visited, snapshot.directories
         );
     }
+    if snapshot.excludes_dependencies {
+        println!("Dependency folders are excluded from directory totals.");
+    }
     if snapshot.coverage != 0 {
         println!(
             "Coverage is incomplete: unreadable, changing or excluded areas are identified in the saved tree."
@@ -339,7 +342,7 @@ fn run() -> Result<()> {
                         c.path.display()
                     );
                 }
-                if reply.history.is_empty() {
+                if reply.history.is_empty() && a.same_dependency_scope(b) {
                     println!("No directory size changes in this scope.");
                 }
             }
