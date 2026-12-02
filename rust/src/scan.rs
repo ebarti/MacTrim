@@ -1,8 +1,9 @@
-//! One metadata-only full traversal. Every directory aggregate is retained.
+//! One metadata-only traversal of the included scan scope.
 use crate::model::*;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashSet,
+    ffi::{OsStr, OsString},
     fs,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -12,7 +13,6 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use walkdir::WalkDir;
 
 /// An expected worker interruption, distinct from a measurement or save failure.
 #[derive(Debug)]
@@ -34,7 +34,7 @@ pub fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
 struct Frame {
     path: PathBuf,
     node: Node,
-    depth: usize,
+    children: std::vec::IntoIter<OsString>,
 }
 
 fn signature(m: &fs::Metadata) -> [u64; 6] {
@@ -61,6 +61,15 @@ fn dataless(m: &fs::Metadata) -> bool {
         let _ = m;
         false
     }
+}
+pub(crate) fn dependency_name(name: &OsStr) -> bool {
+    matches!(
+        name.as_encoded_bytes(),
+        b"node_modules" | b".venv" | b"venv" | b".tox" | b".nox" | b"__pypackages__"
+    )
+}
+pub(crate) fn dependency_path(path: &Path) -> bool {
+    path.components().any(|c| dependency_name(c.as_os_str()))
 }
 fn excluded(
     root: &Path,
@@ -93,6 +102,13 @@ fn excluded(
                     .any(|s| path == Path::new(s)))
         })
 }
+fn skipped(meta: &fs::Metadata) -> Node {
+    Node {
+        signature: signature(meta),
+        status: 1,
+        ..Node::default()
+    }
+}
 fn error(frame: &mut Frame, path: &Path, code: i32) {
     frame.node.status = if [libc::EACCES, libc::EPERM].contains(&code) {
         3
@@ -103,6 +119,48 @@ fn error(frame: &mut Frame, path: &Path, code: i32) {
         frame.node.error = code;
         frame.node.error_path = Some(path.to_owned());
     }
+}
+fn open_directory(path: PathBuf, meta: &fs::Metadata, cancel: &AtomicBool) -> Result<Frame> {
+    let logical = meta.size();
+    let allocated = meta.blocks() * 512;
+    let mut frame = Frame {
+        path,
+        node: Node {
+            signature: signature(meta),
+            logical,
+            allocated,
+            own_logical: logical,
+            own_allocated: allocated,
+            entries: 1,
+            own_entries: 1,
+            ..Node::default()
+        },
+        children: Default::default(),
+    };
+    let mut names = Vec::new();
+    let mut read_error = None;
+    match fs::read_dir(&frame.path) {
+        Ok(entries) => {
+            for entry in entries {
+                check_cancelled(cancel)?;
+                match entry {
+                    Ok(entry) => names.push(entry.file_name()),
+                    Err(e) => {
+                        read_error.get_or_insert(e);
+                    }
+                }
+            }
+        }
+        Err(e) => read_error = Some(e),
+    }
+    if let Some(e) = read_error {
+        let path = frame.path.clone();
+        error(&mut frame, &path, e.raw_os_error().unwrap_or(libc::EIO));
+    }
+    // Keep hardlink attribution deterministic across scans.
+    names.sort_unstable();
+    frame.children = names.into_iter();
+    Ok(frame)
 }
 fn add(parent: &mut Node, child: &Node) -> Result<()> {
     parent.logical = parent
@@ -189,91 +247,46 @@ fn walk(
     }
     let mut index = Index::new(root.to_owned());
     index.full_scan = true;
-    let mut frames: Vec<Frame> = vec![];
+    index.visited = 1;
+    if dependency_path(root) || excluded(root, root, &meta, None, exclusions) {
+        index.insert(root.to_owned(), skipped(&meta));
+        publish(&mut index, &[], root, progress)?;
+        return Ok(index);
+    }
+    let mut frames = vec![open_directory(root.to_owned(), &meta, cancel)?];
     let mut links = HashSet::new();
-    let mut directories = HashSet::new();
+    let mut directories = HashSet::from([(meta.dev(), meta.ino())]);
     let mut aliased = false;
     let mut last = Instant::now() - Duration::from_secs(1);
-    let mut walker = WalkDir::new(root)
-        .follow_links(false)
-        .sort_by_file_name()
-        .max_open(32)
-        .into_iter();
-    while let Some(entry) = walker.next() {
+    while let Some(parent) = frames.last_mut() {
         check_cancelled(cancel)?;
-        let entry = match entry {
-            Ok(e) => e,
-            Err(e) => {
-                if let Some(frame) = frames.last_mut() {
-                    let p = e.path().unwrap_or(&frame.path).to_owned();
-                    error(
-                        frame,
-                        &p,
-                        e.io_error()
-                            .and_then(|x| x.raw_os_error())
-                            .unwrap_or(libc::EIO),
-                    );
-                } else {
-                    return Err(e.into());
-                }
-                continue;
-            }
-        };
-        while frames.last().is_some_and(|f| f.depth >= entry.depth()) {
+        let Some(name) = parent.children.next() else {
             finish(&mut frames, &mut index)?;
-        }
-        let path = entry.path();
+            continue;
+        };
+        let path = parent.path.join(&name);
         index.visited += 1;
-        let meta = match entry.metadata() {
+        let meta = match fs::symlink_metadata(&path) {
             Ok(m) => m,
             Err(e) => {
-                if let Some(f) = frames.last_mut() {
-                    error(
-                        f,
-                        path,
-                        e.io_error()
-                            .and_then(|x| x.raw_os_error())
-                            .unwrap_or(libc::EIO),
-                    );
-                } else {
-                    return Err(e.into());
-                }
+                error(parent, &path, e.raw_os_error().unwrap_or(libc::EIO));
                 continue;
             }
         };
-        if entry.file_type().is_dir() {
-            let mut frame = Frame {
-                path: path.to_owned(),
-                depth: entry.depth(),
-                node: Node {
-                    signature: signature(&meta),
-                    ..Node::default()
-                },
-            };
-            let alias = !directories.insert((meta.dev(), meta.ino()));
+        if meta.is_dir() {
+            let skip =
+                dependency_name(&name) || excluded(root, &path, &meta, Some(parent), exclusions);
+            let alias = !skip && !directories.insert((meta.dev(), meta.ino()));
             aliased |= alias;
-            let skip = excluded(root, path, &meta, frames.last(), exclusions) || alias;
-            if skip {
-                frame.node.status = 1;
-                walker.skip_current_dir();
-            } else {
-                frame.node.logical = meta.size();
-                frame.node.allocated = meta.blocks() * 512;
-                frame.node.own_logical = meta.size();
-                frame.node.own_allocated = meta.blocks() * 512;
-                frame.node.entries = 1;
-                frame.node.own_entries = 1;
+            if skip || alias {
+                index.insert(path, skipped(&meta));
+                continue;
             }
-            let mut running = frame.node.clone();
-            if !skip {
-                running.status = 4;
-            }
-            index.insert(path.to_owned(), running);
-            frames.push(frame);
-        } else if let Some(frame) = frames.last_mut() {
-            frame.node.entries += 1;
-            frame.node.own_entries += 1;
-            if entry.file_type().is_file() && !dataless(&meta) {
+            frames.push(open_directory(path.clone(), &meta, cancel)?);
+        } else {
+            parent.node.entries += 1;
+            parent.node.own_entries += 1;
+            if meta.is_file() && !dataless(&meta) {
                 let linked = meta.nlink() > 1;
                 let duplicate = linked && !links.insert((meta.dev(), meta.ino()));
                 if !duplicate {
@@ -282,22 +295,19 @@ fn walk(
                         allocated: meta.blocks() * 512,
                         ..Node::default()
                     };
-                    add(&mut frame.node, &n)?;
-                    frame.node.own_logical += n.logical;
-                    frame.node.own_allocated += n.allocated;
+                    add(&mut parent.node, &n)?;
+                    parent.node.own_logical += n.logical;
+                    parent.node.own_allocated += n.allocated;
                 }
-                if linked && let Some(owner) = frames.last_mut() {
-                    owner.node.flags |= LINKED;
+                if linked {
+                    parent.node.flags |= LINKED;
                 }
             }
         }
         if last.elapsed() >= Duration::from_millis(150) {
-            publish(&mut index, &frames, path, progress)?;
+            publish(&mut index, &frames, &path, progress)?;
             last = Instant::now();
         }
-    }
-    while !frames.is_empty() {
-        finish(&mut frames, &mut index)?;
     }
     if aliased && let Some(mut node) = index.root_node().cloned() {
         node.flags |= LINKED;
@@ -307,7 +317,7 @@ fn walk(
     Ok(index)
 }
 
-/// A complete foreground measurement, retaining every directory aggregate.
+/// A complete foreground measurement of the included scan scope.
 pub fn full(
     root: &Path,
     exclusions: &[PathBuf],

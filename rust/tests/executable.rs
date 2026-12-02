@@ -6,35 +6,47 @@ fn binary() -> PathBuf {
         .unwrap_or_else(|| env!("CARGO_BIN_EXE_mactrim").into())
 }
 #[test]
-fn native_cli_measures_deep_sizes_and_reports_build_identity() {
+fn native_cli_measures_deep_sizes_skips_dependencies_and_reports_build_identity() {
     let temp = tempfile::tempdir().unwrap();
     let base = fs::canonicalize(temp.path()).unwrap();
     let root = base.join("files");
     let state = base.join("state");
-    fs::create_dir_all(root.join("node_modules/package/deeper")).unwrap();
-    fs::write(
-        root.join("node_modules/package/deeper/data"),
-        vec![1; 65536],
-    )
-    .unwrap();
+    fs::create_dir_all(root.join("source/package/deeper")).unwrap();
+    fs::write(root.join("source/package/deeper/data"), vec![1; 65536]).unwrap();
+    let dependency = root.join("node_modules");
+    let nested = dependency.join("package");
+    fs::create_dir_all(&nested).unwrap();
+    fs::write(nested.join("payload"), vec![2; 1048576]).unwrap();
     std::os::unix::fs::symlink(&root, root.join("cycle")).unwrap();
-    let output = Command::new(binary())
-        .arg("--state")
-        .arg(&state)
-        .arg("--json")
-        .arg("scan")
-        .arg(&root)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let invoke = |command: &str, path: &std::path::Path| -> serde_json::Value {
+        let output = Command::new(binary())
+            .arg("--state")
+            .arg(&state)
+            .arg("--json")
+            .arg(command)
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let result = invoke("scan", &root);
     assert!(result["logical"].as_u64().unwrap() >= 65536);
-    assert_eq!(result["directories"], 4);
+    assert!(result["logical"].as_u64().unwrap() < 1048576);
+    assert_eq!(result["directories"], 5);
+    assert_eq!(result["visited"], 7);
     assert_eq!(result["coverage"], 0);
+    for path in [&dependency, &nested] {
+        assert!(invoke("list", path)["rows"].as_array().unwrap().is_empty());
+    }
+    let skipped = invoke("scan", &nested);
+    assert_eq!(skipped["visited"], 1);
+    assert_eq!(skipped["coverage"], 1);
+    assert_eq!(skipped["logical"], 0);
     let output = Command::new(binary()).arg("build-info").output().unwrap();
     assert!(output.status.success());
     let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
